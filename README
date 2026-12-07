@@ -1,10 +1,13 @@
+custom fork of qemu 10.2.4
 
 modified file:
   qapi/qom.json
   backends/hostmem-ram.c
+  hw/misc/ivshmem-pci.c
 
 
 
 todo:
-  kvm ioeventfd hack
-  address space map hack
+  kvm ioeventfd hack : ok 
+  address space map hack : ok
+  see each file
