@@ -11,6 +11,10 @@
  * See the COPYING file in the top-level directory.
  */
 
+
+//todo register  custom_memory_map , custom_memory_unmap , custom_request_inhabit_monitor , custom_request_init_monitor to named shared memory table
+//- at first device class init registration function
+ 
 #include "qemu/osdep.h"
 #include "system/hostmem.h"
 #include "qapi/error.h"

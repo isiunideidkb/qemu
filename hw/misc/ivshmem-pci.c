@@ -17,6 +17,16 @@
  * GNU GPL, version 2 or (at your option) any later version.
  */
 
+
+ //hacked by IA33
+
+
+
+//todo register custom_request_interrupt function to named shared memory table
+//-at first device class registration function
+
+
+
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
@@ -34,9 +44,16 @@
 #include "chardev/char-fe.h"
 #include "system/hostmem.h"
 #include "qapi/visitor.h"
-
 #include "hw/misc/ivshmem.h"
 #include "qom/object.h"
+
+#if defined(__linux__ ) || defined(__unix__)
+#include <pthread.h>
+#include <semaphore.h>
+#else
+#error "error"
+//使用??? for Windows
+#endif
 
 #define IVSHMEM_DEBUG 0
 #define IVSHMEM_DPRINTF(fmt, ...)                       \
@@ -70,9 +87,147 @@ struct IVShmemState {
     MemoryRegion ivshmem_mmio;   /* BAR 0 写的 */
     MemoryRegion *ivshmem_bar2;  /* BAR 2 */
     MemoryRegion ivshmem_reply; /* BAR4 客户端写回执 */
-    qemu_irq irq_obj;
+
 };
 
+static PCIDevice* g_dev = NULL;
+static struct GPtrArray* g_event_queue = NULL;
+#define geq_auto __attribute__((cleanup(mutex_cleanup)))
+#define geq_guard(arr_ptr) mutex_lock(); \
+                           geq_auto pthread_mutex_t* _placeholder = &geq_mutex; \
+                           assert(arr_ptr != NULL);
+                           
+#ifdef __linux__
+static pthread_mutex_t geq_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static sem_t g_geq_signal;
+static sem_t g_reply_signal;
+#elif defined(__unix)
+static pthread_mutex_t geq_mutex;
+static sem_t g_geq_signal;
+static sem_t g_reply_signal;
+#else
+#error "error"
+//使用??? for Windows
+#endif
+
+
+
+
+static void mutex_cleanup(pthread_mutex_t** p) {
+  int ret = pthread_mutex_unlock(&geq_mutex);
+  if(ret != 0) {
+    printf("UB \n");
+    abort();
+  }
+}
+
+static void mutex_lock() {
+  int ret = pthread_mutex_lock(&geq_mutex);
+  if(ret != 0) {
+    printf("UB \n");
+    abort();
+  }
+}
+
+//条件唤醒队列 给consumer,notifier用
+static inline void geq_signal_wait() {
+  sem_wait(&g_geq_signal);
+}
+static inline void geq_signal_notify() {
+  sem_post(&g_geq_signal);
+}
+
+//条件唤醒队列 给consumer,notifier用 用于回应的(client-write back)
+static inline void reply_signal_wait() {
+  sem_wait(&g_reply_signal);
+}
+static inline void reply_signal_notify() {
+  sem_post(&g_reply_signal);
+}
+
+static inline unsigned int geq_get_length(void) {
+    geq_guard(g_event_queue);
+    return g_event_queue->len;
+}
+
+//添加 在动态数组最后的
+static inline void geq_push_ptr(unsigned long data)
+{
+    geq_guard(g_event_queue);
+    unsigned long *p = malloc(sizeof(unsigned long));
+    if (!p)
+    {
+        return;
+    }
+    *p = data;
+    g_ptr_array_add(g_event_queue, p);
+}
+
+//借用第一个(index 0)数组的信息
+static inline unsigned long* geq_borrow_ptr(void)
+{
+    geq_guard(g_event_queue);
+    if (g_event_queue->len == 0)
+    {
+        return NULL;
+    }
+    return g_event_queue->pdata[0];
+}
+
+//free 第一个的 失败忽略 
+static inline void geq_drop_ptr(void)
+{
+    geq_guard(g_event_queue);
+    if (g_event_queue->len == 0)
+    {
+        return;
+    }
+    void *ptr = g_ptr_array_remove_index(g_event_queue, 0);
+    free(ptr);
+}
+
+static inline void callonce_initialize_resources(IVShmemState* opaque) {
+  sem_init(g_reply_signal,0,0);
+  sem_init(g_geq_signal,0,0);
+#ifdef __unix__ || !defined(__linux__)
+  pthread_mutexattr_t regardless_mutexattr;
+  pthread_mutexattr_init(regardless_mutexattr);
+  pthread_mutexattr_settype(regardless_mutexattr,PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(geq_mutex,regardless_mutexattr);
+#endif
+  g_event_queue = g_ptr_array_new();
+  if(g_event_queue == NULL)
+    abort();
+  g_dev ? abort(), (g_dev = opqaue);//do not init twice
+  g_consume_event();
+  //时序问题 反正保证最后一定可以的flag是g_dev 不是 NULLPTR 其他的全部不行
+}
+
+static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
+  g_dev = NULL; //其他不是因为设计的就是长期存在的
+}
+
+void custom_request_interrupt(unsigned long offset,unsigned long reserved,unsigned long reserved1) {
+  if (g_dev == NULL) {
+    printf("[HACK] WARNING illegal interrupt request");
+  }
+  geq_push_ptr(offset);
+  geq_signal_notify();
+}
+
+static void g_consume_event() {
+  if(g_dev == NULL) {
+    printf("[HACK] ivshmem failed to initialize or did not initialize yet\n");
+    abort();
+  }
+  while(1) {
+    geq_signal_wait();
+    consume_shared_v = geq_borrow_ptr();
+    pci_set_irq(g_dev,1);
+    pci_set_irq(g_dev,0); //make a pulse    
+    reply_signal_wait();
+  }
+}
 
 //readonly,write has no side effect
 static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned size){
@@ -80,8 +235,10 @@ static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned si
   return;
 }
 
-
 static unsigned long* consume_shared_v = NULL;
+
+
+//client必须要等到接受中断后才可以看 并且只能从开头看 否则程序崩溃 UB 因为这个是非常重要的 即便是0也会严重影响整个程序的行为
 
 //readonly
 static uint64_t ivshmem_io_read(void *opaque, hwaddr addr,
@@ -89,11 +246,11 @@ static uint64_t ivshmem_io_read(void *opaque, hwaddr addr,
 {
     //只能从开头读
     if(addr != 0) {
-      printf("[!!HACK!!] illegal reading for BAR0(no size effect)");
-      return 0;
+      printf("[!!HACK!!] illegal reading for BAR0");
+      abort();
     }
     //为什么这里是NULL 没有初始化就要abort 后面的reply写入没有初始化的也没有?
-    //不同于write reply，read offset是非常重要的 绝大多数信息的持有者都是我们这边 客户端错误写了 我们可以判断并且忽略 那我错误地发送了呢?这种情况客户端不知道这个回应是否是合法的 并且大概率整个操作都是非法的 需要abort 只需要在这里abort
+    //不同于write reply，read offset是非常重要的 绝大多数信息的持有者都是我们这边 客户端错误写了 我们可以判断并且忽略 那我错误地发送了呢?这种情况客户端不知道这个回应是否是合法的 并且整个操作都是非法的(从时序上来看 NULL压根就不可能 因为必须要等到客户端受到了中断后才可以读 没有受到中断不允许触发读) 需要abort 只需要在这里abort
     return consume_shared_v ? *consume_shared_v : printf("[!HACK!] FATAL ERROR read for a un-consumed queue"),abort(),0 ;
 }
 static const MemoryRegionOps ivshmem_mmio_ops = {
@@ -101,7 +258,7 @@ static const MemoryRegionOps ivshmem_mmio_ops = {
     .write = ivshmem_io_write, // note 尝试NULL 因为这个确实没啥用
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
-        .min_access_size = 4,
+        .min_access_size = 8,
         .max_access_size = 8,
     },
 };
@@ -110,6 +267,8 @@ static const MemoryRegionOps ivshmem_mmio_ops = {
 //对齐
 static unsigned long client_reply_v = 1;
 
+
+//因为是client回执的 host掌控大部分数据知道client的情况 所以如果客户端错误写 我们可以忽略
 
 //rw
 static uint64_t io_read_reply(void* opaque,hwaddr addr,unsigned size){
@@ -127,11 +286,18 @@ static void io_write_reply(void *opaque, hwaddr addr,uint64_t val, unsigned size
     return;
   }
   if(val == 0) {
-    //    client_reply_v = 1; //resume 实际上我们压根不需要这个
+    //看看有没有被消费 不用看g_dev,设备好了不代表被消费了 这有一说一
+    consume_shared_v = NULL;
+//    client_reply_v = 1; //resume 实际上我们压根不需要这个
     
-    //todo event_queue.return_back_and_drop(consume_shared_v);
-    //todo 如果本身就没有消费你就先来了 打印警告(no side effect) 就是不需要去notify wait_client_writeback了
-    //todo notify wait_client_writeback
+    if(consume_shared_v == NULL) {
+      printf("[HACK] illegal write,consumer not available (no side effect)\n");
+      return;
+    }
+    geq_drop_ptr();    
+    reply_signal_notify();
+    //todo 如果本身就没有消费你就先来了 打印警告(no side effect) 就是不需要去notify wait_client_writeback了 : ok
+    //todo notify wait_client_writeback : ok
   }
 }
 static const MemoryRegionOps ivshmem_mmio_ops_reply = {
@@ -140,7 +306,7 @@ static const MemoryRegionOps ivshmem_mmio_ops_reply = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 4,
-        .max_access_size = 8,
+        .max_access_size = 4,
     },
 };
 
@@ -185,8 +351,7 @@ static void ivshmem_common_realize(PCIDevice *dev, Error **errp)
 
     pci_conf = dev->config;
     pci_conf[PCI_COMMAND] = PCI_COMMAND_IO | PCI_COMMAND_MEMORY;
-    pci_conf[PCI_INTERRUPT_PIN] = 3; //分配IRQ3
-    s->irq_obj = pci_allocate_irq(dev);
+    pci_conf[PCI_INTERRUPT_PIN] = 2; //分配IRQ2(0-3) 默认不会分配!
     memory_region_init_io(&s->ivshmem_mmio, OBJECT(s), &ivshmem_mmio_ops, s,
                           "ivshmem-mmio", 16);
 
@@ -198,10 +363,6 @@ static void ivshmem_common_realize(PCIDevice *dev, Error **errp)
 
     pci_register_bar(dev, 4, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_PREFETCH,
                      &s->ivshmem_reply);		     
-
-		     
-
-    /* plain mode: shared memory comes from a hostmem backend */
 
     if (s->hostmem != NULL) {
         IVSHMEM_DPRINTF("using hostmem\n");
@@ -215,16 +376,16 @@ static void ivshmem_common_realize(PCIDevice *dev, Error **errp)
                      PCI_BASE_ADDRESS_MEM_PREFETCH |
                      PCI_BASE_ADDRESS_MEM_TYPE_64,
                      s->ivshmem_bar2);
+    callonce_initialize_resources(s);
 }
 
 static void ivshmem_exit(PCIDevice *dev)
 {
     IVShmemState *s = IVSHMEM_COMMON(dev);
-
     if(s->hostmem && memory_region_is_mapped(s->ivshmem_bar2)) {
       host_memory_backend_set_mapped(s->hostmem, false);
     }
-    qemu_free_irq(s->irq_obj);
+    callonce_deinitialize_resources(s);
 }
 
 static void ivshmem_common_class_init(ObjectClass *klass, const void *data)
@@ -234,9 +395,6 @@ static void ivshmem_common_class_init(ObjectClass *klass, const void *data)
 
     k->realize = ivshmem_common_realize;
     k->exit = ivshmem_exit;
-
-    /* config_write left as default (pci_default_write_config) */
-
     k->vendor_id = PCI_VENDOR_ID_IVSHMEM;
     k->device_id = PCI_DEVICE_ID_IVSHMEM;
     k->class_id = PCI_CLASS_MEMORY_RAM;
@@ -295,7 +453,6 @@ static const TypeInfo ivshmem_plain_info = {
     .class_init    = ivshmem_plain_class_init,
 };
 
-/* ===== DOORBELL (disabled) ===== */
 static void ivshmem_doorbell_init(Object *obj)
 {
     printf("[HACK] do not use doorbell");
