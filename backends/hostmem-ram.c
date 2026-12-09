@@ -13,7 +13,14 @@
 
 
 //todo register  custom_memory_map , custom_memory_unmap , custom_request_inhabit_monitor , custom_request_init_monitor to named shared memory table
-//- at first device class init registration function
+//- at first device class init registration function : ok
+
+//layout of dispatch table was modified,follow up the fix
+
+
+//todo optimise the inhabit_monitor init_monitor branch logic, concurrency optimization & correction semantics
+
+#define _CONCURRENCY_ASSHOLE
  
 #include "qemu/osdep.h"
 #include "system/hostmem.h"
@@ -24,10 +31,12 @@
 #include "system/address-spaces.h"
 #include "system/ram_addr.h"
 #include "exec/hwaddr.h"
-#include <dlfcn.h>
 #include "qemu/event_notifier.h"
 #include <poll.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 #ifndef __unix__
 #error "this hack only works at unix-like OS"
 #endif
@@ -67,6 +76,8 @@ ram_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
   
   {
     //__attribute((cleanup(g_free)))
+    //note memory_region_init_ram_device_ptr shall destory the device name str resource automaticly,
+    //but memory_region_init_ram_flags_nomigrate WILL NOT
     const char* _name = host_memory_backend_get_name(backend);
     printf("[HACK.INFO] class: %s ptr: %p,size: %lu \n",_name,result.ptr,backend->size);
     memory_region_init_ram_device_ptr(&(backend->mr),OBJECT(backend),_name,backend->size,result.ptr);
@@ -122,13 +133,18 @@ static void hack_host_memory_backend_set_bool(Object* obj,bool data,Error** errp
   }
   return;
 }
+
+
+
 //HACK
+static void register_routines();
 
 static void
-ram_backend_class_init(ObjectClass *oc, const void *data)
+ram_backend_class_init(ObjectClass *oc, const void *data) //accrodding the spec of QOM,class initialization is call-once
 {
   HostMemoryBackendClass *bc = MEMORY_BACKEND_CLASS(oc);
   bc->alloc = ram_backend_memory_alloc;
+  register_routines();
 }
 
 static void
@@ -229,7 +245,7 @@ char __attribute__((visibility("default"),sysv_abi)) custom_memory_unmap(void* h
 {
   AddressSpace* as = &address_space_memory;
   AddressSpace _empty_example;
-  memset(&_empty_example,0,sizeof(AddressSpace));
+  memset(&_empty_example,0,sizeof(AddressSpace)); //根据定义 这个鬼玩意是一个静态的变量 不同于malloc 未初始化状态应该是0
   if(length == 0)
     return -1;
   if((!is_write) && (access_len != 0))
@@ -245,7 +261,8 @@ char __attribute__((visibility("default"),sysv_abi)) custom_memory_unmap(void* h
 }
 
 
-bool is_init = false;
+static bool is_init = false;
+_Static_assert(sizeof(is_init) == 1,"bool impl of this platfrom may produce non-atomic-ity fault,terminated");
 struct __custom_table {
   struct __custom_table* next;
   void* start_addr;
@@ -380,7 +397,7 @@ static void custom_internal_cleanup(struct __custom_table** matched_node) {
 
 //todo custom_request_enter_monitor monitor specificed addr(host virt addr) using memory_region_add_evnetfd call custom_request_notify for accepting an event
 bool __attribute__((visibility("default"),sysv_abi)) custom_request_inhabit_monitor(void* addr) {
-  if(!is_init) return false;
+  if(!is_init) return false; //单字节的? 不要管
   if(global_rpc_mr == NULL) return false;
   struct __custom_table* __attribute__((cleanup(custom_internal_cleanup))) matched_node = NULL;
   struct __custom_table* cur_node = &head;
@@ -447,3 +464,32 @@ bool __attribute__((visibility("default"),sysv_abi)) custom_request_inhabit_moni
 
 
 #pragma GCC diagnostic pop
+
+
+//HACK unixes only
+static void* checked_register_shm(const char* name,void* routine_ptr) {
+  int fd;
+  if (fd = shm_open(name,O_CREAT|O_RDWR,0666),fd != 0)
+    abort();
+  if (ftruncate(fd,8) == -1)
+    abort();
+  char** mapped_ptr;
+//actually it's a nested ptr,routine_t**  
+  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),!mapped_ptr)
+    abort();
+  *mapped_ptr = (char*)routine_ptr;
+}
+
+static void register_routines() {
+/*
+register these routines:
+  custom_request_inhabit_monitor
+  custom_request_init_monitor
+  custom_memory_map : zero-copied guaranteed map
+  custom_memory_unmap : zero-copied guaranteed unmap
+*/
+  checked_register_shm("/custom-request-inhabit-monitor",(void*)custom_request_inhabit_monitor);
+  checked_register_shm("/custom-request-init-monitor",(void*)custom_request_init_monitor);
+  checked_register_shm("/custom-memory-map",(void*)custom_memory_map);
+  checked_register_shm("/custom-memory-unmap",(void*)custom_memory_unmap);
+}

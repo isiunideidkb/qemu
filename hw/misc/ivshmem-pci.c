@@ -23,7 +23,7 @@
 
 
 //todo register custom_request_interrupt function to named shared memory table
-//-at first device class registration function
+//-at first device class registration function : ok
 
 
 
@@ -50,6 +50,9 @@
 #if defined(__linux__ ) || defined(__unix__)
 #include <pthread.h>
 #include <semaphore.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 #else
 #error "error"
 //使用??? for Windows
@@ -186,6 +189,15 @@ static inline void geq_drop_ptr(void)
     free(ptr);
 }
 
+
+__attributes__((sysv_abi)) void custom_request_interrupt(unsigned long offset,unsigned long reserved,unsigned long reserved1) {
+  if (g_dev == NULL) {
+    printf("[HACK] WARNING illegal interrupt request");
+  }
+  geq_push_ptr(offset);
+  geq_signal_notify();
+}
+
 static inline void callonce_initialize_resources(IVShmemState* opaque) {
   sem_init(g_reply_signal,0,0);
   sem_init(g_geq_signal,0,0);
@@ -199,20 +211,26 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
   if(g_event_queue == NULL)
     abort();
   g_dev ? abort(), (g_dev = opqaue);//do not init twice
+#if defined(__linux__) || defined(__unix__)
+  int fd;
+  if (fd = shm_open("/custom-request-interrupt-fd",O_CREAT|O_RDWR,0666),fd != 0)
+    abort();
+  if (ftruncate(fd,8) == -1)
+    abort();
+  char** mapped_ptr;
+//actually it's a nested ptr,routine_t**  
+  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),!mapped_ptr)
+    abort();
+  *mapped_ptr = (char*)custom_request_interrupt;
+#else
+#error "error"
+#endif    
   g_consume_event();
   //时序问题 反正保证最后一定可以的flag是g_dev 不是 NULLPTR 其他的全部不行
 }
 
 static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
   g_dev = NULL; //其他不是因为设计的就是长期存在的
-}
-
-void custom_request_interrupt(unsigned long offset,unsigned long reserved,unsigned long reserved1) {
-  if (g_dev == NULL) {
-    printf("[HACK] WARNING illegal interrupt request");
-  }
-  geq_push_ptr(offset);
-  geq_signal_notify();
 }
 
 static void g_consume_event() {
