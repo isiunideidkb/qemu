@@ -213,13 +213,13 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
   g_dev ? abort(), (g_dev = opqaue);//do not init twice
 #if defined(__linux__) || defined(__unix__)
   int fd;
-  if (fd = shm_open("/custom-request-interrupt-fd",O_CREAT|O_RDWR,0666),fd != 0)
+  if (fd = shm_open("/custom-request-interrupt-fd",O_CREAT|O_RDWR,0666),fd < 0)
     abort();
   if (ftruncate(fd,8) == -1)
     abort();
   char** mapped_ptr;
 //actually it's a nested ptr,routine_t**  
-  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),!mapped_ptr)
+  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),mapped_ptr == MAP_FAILED)
     abort();
   *mapped_ptr = (char*)custom_request_interrupt;
 #else

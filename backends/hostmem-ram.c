@@ -58,13 +58,22 @@ ram_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
     error_setg(errp,"[HACK.ERROR] size must smaller than 4GB size");
     stat = false;
     return stat;
-  }  
-  void* func_ptr = dlsym(RTLD_DEFAULT,"custom_request_addr");
-  if(func_ptr == NULL) {
+  }
+
+  int fd = shm_open("/custom-request-addr",O_RDONLY,0666);
+  if (fd < 0) {
     error_setg(errp,"[HACK.ERROR] CAN NOT get the func ptr custom_request_addr");
     stat = false;
     return stat;
   }
+  char** mapped_ptr;
+//actually it's a nested ptr,routine_t**  
+  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0), mapped_ptr == MAP_FAILED) {
+    error_setg(errp,"[HACK.ERROR] CAN NOT get the func ptr custom_request_addr");
+    stat = false;
+    return stat;    
+  }
+  void* func_ptr = (void*)*mapped_ptr;
   cust_rq_t func = (cust_rq_t)func_ptr;
   __typeof__(func(1ull)) result = func(backend->size);
   if( (result.ptr == NULL) ||
@@ -262,7 +271,6 @@ char __attribute__((visibility("default"),sysv_abi)) custom_memory_unmap(void* h
 
 
 static bool is_init = false;
-_Static_assert(sizeof(is_init) == 1,"bool impl of this platfrom may produce non-atomic-ity fault,terminated");
 struct __custom_table {
   struct __custom_table* next;
   void* start_addr;
@@ -469,13 +477,13 @@ bool __attribute__((visibility("default"),sysv_abi)) custom_request_inhabit_moni
 //HACK unixes only
 static void* checked_register_shm(const char* name,void* routine_ptr) {
   int fd;
-  if (fd = shm_open(name,O_CREAT|O_RDWR,0666),fd != 0)
+  if (fd = shm_open(name,O_CREAT|O_RDWR,0666),fd < 0)
     abort();
   if (ftruncate(fd,8) == -1)
     abort();
   char** mapped_ptr;
 //actually it's a nested ptr,routine_t**  
-  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),!mapped_ptr)
+  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),mapped_ptr == MAP_FAILED)
     abort();
   *mapped_ptr = (char*)routine_ptr;
 }
