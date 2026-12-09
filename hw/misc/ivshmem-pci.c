@@ -26,7 +26,6 @@
 //-at first device class registration function : ok
 
 
-
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
@@ -374,7 +373,7 @@ static void ivshmem_common_realize(PCIDevice *dev, Error **errp)
                           "ivshmem-mmio", 16);
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
-                     &s->ivshmem_mmio);
+                     &s->ivshmem_mmio); //here, todo optimization for offset BAR resource,do CPU prefetchtx,using existing mem ptr + prefetch instead of
 
     memory_region_init_io(&s->ivshmem_reply, OBJECT(s), &ivshmem_mmio_ops_reply, s,
                           "ivshmem-mmio-reply", 16);
