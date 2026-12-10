@@ -200,7 +200,7 @@ __attributes__((sysv_abi)) void custom_request_interrupt(unsigned long offset,un
 static inline void callonce_initialize_resources(IVShmemState* opaque) {
   sem_init(g_reply_signal,0,0);
   sem_init(g_geq_signal,0,0);
-#ifdef __unix__ || !defined(__linux__)
+#ifdef __unix__ && !defined(__linux__)
   pthread_mutexattr_t regardless_mutexattr;
   pthread_mutexattr_init(regardless_mutexattr);
   pthread_mutexattr_settype(regardless_mutexattr,PTHREAD_MUTEX_RECURSIVE);
@@ -218,7 +218,7 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
     abort();
   char** mapped_ptr;
 //actually it's a nested ptr,routine_t**  
-  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),mapped_ptr == MAP_FAILED)
+  if (mapped_ptr = (char**)mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),(void*)mapped_ptr == MAP_FAILED)
     abort();
   *mapped_ptr = (char*)custom_request_interrupt;
 #else
@@ -232,6 +232,9 @@ static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
   g_dev = NULL; //其他不是因为设计的就是长期存在的
 }
 
+//this var represents whether the shared_v is readable
+static _Bool client_reply_v = 0;
+
 static void g_consume_event() {
   if(g_dev == NULL) {
     printf("[HACK] ivshmem failed to initialize or did not initialize yet\n");
@@ -241,10 +244,14 @@ static void g_consume_event() {
     geq_signal_wait();
     consume_shared_v = geq_borrow_ptr();
     pci_set_irq(g_dev,1);
+    __asm__ volatile ("lock xchg $1,%[var]" : [var]"=rm"(client_reply_v) :
+                                              : );
     pci_set_irq(g_dev,0); //make a pulse    
     reply_signal_wait();
   }
 }
+
+
 
 //readonly,write has no side effect
 static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned size){
@@ -275,21 +282,18 @@ static const MemoryRegionOps ivshmem_mmio_ops = {
     .write = ivshmem_io_write, // note 尝试NULL 因为这个确实没啥用
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
-        .min_access_size = 8,
+        .min_access_size = 4,
         .max_access_size = 8,
     },
 };
 
-
-//对齐
-static unsigned long client_reply_v = 1;
 
 
 //因为是client回执的 host掌控大部分数据知道client的情况 所以如果客户端错误写 我们可以忽略
 
 //rw
 static uint64_t io_read_reply(void* opaque,hwaddr addr,unsigned size){
-  if(qddr != 0)
+  if(addr != 0)
     return 0;
   return client_reply_v;
 }
@@ -303,15 +307,15 @@ static void io_write_reply(void *opaque, hwaddr addr,uint64_t val, unsigned size
     return;
   }
   if(val == 0) {
-    //看看有没有被消费 不用看g_dev,设备好了不代表被消费了 这有一说一
-    consume_shared_v = NULL;
-//    client_reply_v = 1; //resume 实际上我们压根不需要这个
     
     if(consume_shared_v == NULL) {
       printf("[HACK] illegal write,consumer not available (no side effect)\n");
       return;
     }
-    geq_drop_ptr();    
+    __asm__ volatile ("lock xchg $0,%[var]" : [var]"=rm"(client_reply_v) :
+                                              :);    
+    geq_drop_ptr();
+    consume_shared_v = NULL;
     reply_signal_notify();
     //todo 如果本身就没有消费你就先来了 打印警告(no side effect) 就是不需要去notify wait_client_writeback了 : ok
     //todo notify wait_client_writeback : ok
@@ -329,31 +333,6 @@ static const MemoryRegionOps ivshmem_mmio_ops_reply = {
 
 
 /*
-  客户端编写指南  大致伪代码 i386
-  客户端在接收到中断后 可以尝试
-  atomic if == using cmpxchg or xchg
-  bool is_init = false;
-  unsigned int old_v;
-  unsigned short giveup_time = 5;
-  void handle_interrupt() {
-head:
-    if(giveup_time == 0)
-      //giveup
-    atomic if(!is_init)
-      bar0,old_v = read(addr_of_bar0);
-      is_init = 1;
-    else {
-      bar0 = read(addr_of_bar0);
-      if(old_v == bar0)
-        giveup_time--, goto head;
-      old_v = bar0;
-      giveup_time = 5;
-    }
-    //存储bar
-    //write(1,addr_of_bar4)
-    //cmpxchg : 判断这个地址是否真的是1 如果是 就的确放到FIFO 事件正式成功 不是 直接out 但是还是需要LOG警告出来的 因为miss了 只有可能是清理失败了 没有报错然后用之前的 正好失败
-    //对于这种情况 写入失败了 这个offset大概率也停摆了 直接BSOD 遇到不一样的直接BSOD
-  }
 */
 
 static void ivshmem_reset(DeviceState *d)

@@ -68,7 +68,7 @@ ram_backend_memory_alloc(HostMemoryBackend *backend, Error **errp)
   }
   char** mapped_ptr;
 //actually it's a nested ptr,routine_t**  
-  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0), mapped_ptr == MAP_FAILED) {
+  if (mapped_ptr = (char**)mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),(void*)mapped_ptr == MAP_FAILED)
     error_setg(errp,"[HACK.ERROR] CAN NOT get the func ptr custom_request_addr");
     stat = false;
     return stat;    
@@ -483,7 +483,7 @@ static void* checked_register_shm(const char* name,void* routine_ptr) {
     abort();
   char** mapped_ptr;
 //actually it's a nested ptr,routine_t**  
-  if (mapped_ptr = mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),mapped_ptr == MAP_FAILED)
+  if (mapped_ptr = (char**)mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),(void*)mapped_ptr == MAP_FAILED)
     abort();
   *mapped_ptr = (char*)routine_ptr;
 }
