@@ -262,7 +262,7 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
 
 //readonly,write has no side effect
 static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned size){
-  printf("[!!HACK!!] WARN DO NOT WRITE BAR0(no size effect)");
+  printf("[!!HACK!!] WARN DO NOT WRITE BAR0(no size effect) \n");
   return;
 }
 
@@ -276,12 +276,12 @@ static uint64_t ivshmem_io_read(void *opaque, hwaddr addr,
 {
     //只能从开头读
     if(addr != 0) {
-      printf("[!!HACK!!] illegal reading for BAR0");
+      printf("[!!HACK!!] illegal reading for BAR0 \n");
       abort();
     }
     //为什么这里是NULL 没有初始化就要abort 后面的reply写入没有初始化的也没有?
     //不同于write reply，read offset是非常重要的 绝大多数信息的持有者都是我们这边 客户端错误写了 我们可以判断并且忽略 那我错误地发送了呢?这种情况客户端不知道这个回应是否是合法的 并且整个操作都是非法的(从时序上来看 NULL压根就不可能 因为必须要等到客户端受到了中断后才可以读 没有受到中断不允许触发读) 需要abort 只需要在这里abort
-    return consume_shared_v ? *consume_shared_v : printf("[!HACK!] FATAL ERROR read for a un-consumed queue"),abort(),0 ;
+    return consume_shared_v ? *consume_shared_v : printf("[!HACK!] FATAL ERROR read for a un-consumed queue \n"),abort(),0 ;
 }
 static const MemoryRegionOps ivshmem_mmio_ops = {
     .read = ivshmem_io_read,
@@ -457,13 +457,13 @@ static const TypeInfo ivshmem_plain_info = {
 
 static void ivshmem_doorbell_init(Object *obj)
 {
-    printf("[HACK] do not use doorbell");
+    printf("[HACK] do not use doorbell \n");
     abort();
 }
 
 static void ivshmem_doorbell_realize(PCIDevice *dev, Error **errp)
 {
-    printf("[HACK] do not use doorbell");
+    printf("[HACK] do not use doorbell \n");
     abort();
 }
 
