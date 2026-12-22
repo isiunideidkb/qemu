@@ -8,6 +8,5 @@ modified file:
 
 
 todo:
-  kvm ioeventfd hack : ok 
-  address space map hack : ok
-  see each file
+  using MSI instead of INTx interrupt
+  Win32 support
