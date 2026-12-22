@@ -26,6 +26,13 @@
 //-at first device class registration function : ok
 
 
+
+#pragma GCC diagnostic ignored "-Wstrict-prototypes"
+#pragma GCC diagnostic ignored "-Wold-style-definition"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wmissing-prototypes"
+
+
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
@@ -45,6 +52,7 @@
 #include "qapi/visitor.h"
 #include "hw/misc/ivshmem.h"
 #include "qom/object.h"
+#include "hw/pci/pci_device.h"
 
 #if defined(__linux__ ) || defined(__unix__)
 #include <pthread.h>
@@ -88,12 +96,12 @@ struct IVShmemState {
     HostMemoryBackend *hostmem;
     MemoryRegion ivshmem_mmio;   /* BAR 0 写的 */
     MemoryRegion *ivshmem_bar2;  /* BAR 2 */
-    MemoryRegion ivshmem_reply; /* BAR4 客户端写回执 */
+    MemoryRegion ivshmem_reply; /* BAR4 客户写回执 */
 
 };
 
 static PCIDevice* g_dev = NULL;
-static struct GPtrArray* g_event_queue = NULL;
+static GPtrArray* g_event_queue = NULL;
 #define geq_auto __attribute__((cleanup(mutex_cleanup)))
 #define geq_guard(arr_ptr) mutex_lock(); \
                            geq_auto pthread_mutex_t* _placeholder = &geq_mutex; \
@@ -189,7 +197,7 @@ static inline void geq_drop_ptr(void)
 }
 
 
-__attributes__((sysv_abi)) void custom_request_interrupt(unsigned long offset,unsigned long reserved,unsigned long reserved1) {
+__attribute__((sysv_abi)) void custom_request_interrupt(unsigned long long offset,unsigned long long reserved,unsigned long long reserved1) {
   if (g_dev == NULL) {
     printf("[HACK] WARNING illegal interrupt request");
   }
@@ -197,19 +205,42 @@ __attributes__((sysv_abi)) void custom_request_interrupt(unsigned long offset,un
   geq_signal_notify();
 }
 
+static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
+  g_dev = NULL; //其他不是因为设计的就是长期存在的
+}
+
+//this var represents whether the shared_v is readable
+static volatile _Bool client_reply_v = 0;
+static unsigned long* consume_shared_v = NULL;
+static void g_consume_event() {
+  if(g_dev == NULL) {
+    printf("[HACK] ivshmem failed to initialize or did not initialize yet\n");
+    abort();
+  }
+  while(1) {
+    geq_signal_wait();
+    consume_shared_v = geq_borrow_ptr();
+    pci_set_irq(g_dev,1);
+    __asm__ volatile ("mov $1,%%al \n\t lock xchgb %%al,%[var] \n\t" : [var]"=m"(client_reply_v) :
+                                              : "al"); 
+    pci_set_irq(g_dev,0); //make a pulse    
+    reply_signal_wait();
+  }
+}
+
 static inline void callonce_initialize_resources(IVShmemState* opaque) {
-  sem_init(g_reply_signal,0,0);
-  sem_init(g_geq_signal,0,0);
-#ifdef __unix__ && !defined(__linux__)
+  sem_init(&g_reply_signal,0,0);
+  sem_init(&g_geq_signal,0,0);
+#if defined(__unix__) && !defined(__linux__)
   pthread_mutexattr_t regardless_mutexattr;
-  pthread_mutexattr_init(regardless_mutexattr);
-  pthread_mutexattr_settype(regardless_mutexattr,PTHREAD_MUTEX_RECURSIVE);
-  pthread_mutex_init(geq_mutex,regardless_mutexattr);
+  pthread_mutexattr_init(&regardless_mutexattr);
+  pthread_mutexattr_settype(&regardless_mutexattr,PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&geq_mutex,&regardless_mutexattr);
 #endif
   g_event_queue = g_ptr_array_new();
   if(g_event_queue == NULL)
     abort();
-  g_dev ? abort(), (g_dev = opqaue);//do not init twice
+  g_dev ? abort() : (g_dev = &(opaque->parent_obj)); //do not init twice
 #if defined(__linux__) || defined(__unix__)
   int fd;
   if (fd = shm_open("/custom-request-interrupt-fd",O_CREAT|O_RDWR,0666),fd < 0)
@@ -228,30 +259,6 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
   //时序问题 反正保证最后一定可以的flag是g_dev 不是 NULLPTR 其他的全部不行
 }
 
-static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
-  g_dev = NULL; //其他不是因为设计的就是长期存在的
-}
-
-//this var represents whether the shared_v is readable
-static _Bool client_reply_v = 0;
-
-static void g_consume_event() {
-  if(g_dev == NULL) {
-    printf("[HACK] ivshmem failed to initialize or did not initialize yet\n");
-    abort();
-  }
-  while(1) {
-    geq_signal_wait();
-    consume_shared_v = geq_borrow_ptr();
-    pci_set_irq(g_dev,1);
-    __asm__ volatile ("lock xchg $1,%[var]" : [var]"=rm"(client_reply_v) :
-                                              : );
-    pci_set_irq(g_dev,0); //make a pulse    
-    reply_signal_wait();
-  }
-}
-
-
 
 //readonly,write has no side effect
 static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned size){
@@ -259,7 +266,6 @@ static void ivshmem_io_write(void *opaque, hwaddr addr,uint64_t val, unsigned si
   return;
 }
 
-static unsigned long* consume_shared_v = NULL;
 
 
 //client必须要等到接受中断后才可以看 并且只能从开头看 否则程序崩溃 UB 因为这个是非常重要的 即便是0也会严重影响整个程序的行为
@@ -312,8 +318,8 @@ static void io_write_reply(void *opaque, hwaddr addr,uint64_t val, unsigned size
       printf("[HACK] illegal write,consumer not available (no side effect)\n");
       return;
     }
-    __asm__ volatile ("lock xchg $0,%[var]" : [var]"=rm"(client_reply_v) :
-                                              :);    
+    __asm__ volatile ("mov $0,%%al \n\t lock xchgb %%al,%[var] \n\t" : [var]"=m"(client_reply_v) :
+                                              : "al"); 
     geq_drop_ptr();
     consume_shared_v = NULL;
     reply_signal_notify();
@@ -322,8 +328,8 @@ static void io_write_reply(void *opaque, hwaddr addr,uint64_t val, unsigned size
   }
 }
 static const MemoryRegionOps ivshmem_mmio_ops_reply = {
-    .read = ivshmem_io_read_reply,
-    .write = ivshmem_io_write_reply,
+    .read = io_read_reply,
+    .write = io_write_reply,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 4,
@@ -391,8 +397,8 @@ static void ivshmem_common_class_init(ObjectClass *klass, const void *data)
 
     k->realize = ivshmem_common_realize;
     k->exit = ivshmem_exit;
-    k->vendor_id = PCI_VENDOR_ID_IVSHMEM;
-    k->device_id = PCI_DEVICE_ID_IVSHMEM;
+    k->vendor_id = 0x1af4;
+    k->device_id = 0x1110;
     k->class_id = PCI_CLASS_MEMORY_RAM;
     k->revision = 1;
     device_class_set_legacy_reset(dc, ivshmem_reset);
