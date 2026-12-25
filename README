@@ -10,3 +10,4 @@ modified file:
 todo:
   using MSI instead of INTx interrupt
   Win32 support
+  possible optimizations

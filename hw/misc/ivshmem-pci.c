@@ -212,7 +212,7 @@ static inline void callonce_deinitialize_resources(IVShmemState* opaque) {
 //this var represents whether the shared_v is readable
 static volatile _Bool client_reply_v = 0;
 static unsigned long* consume_shared_v = NULL;
-static void g_consume_event() {
+static void* g_consume_event(void*) {
   if(g_dev == NULL) {
     printf("[HACK] ivshmem failed to initialize or did not initialize yet\n");
     abort();
@@ -226,6 +226,7 @@ static void g_consume_event() {
     pci_set_irq(g_dev,0); //make a pulse    
     reply_signal_wait();
   }
+  return NULL;
 }
 
 static inline void callonce_initialize_resources(IVShmemState* opaque) {
@@ -243,7 +244,7 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
   g_dev ? abort() : (g_dev = &(opaque->parent_obj)); //do not init twice
 #if defined(__linux__) || defined(__unix__)
   int fd;
-  if (fd = shm_open("/custom-request-interrupt-fd",O_CREAT|O_RDWR,0666),fd < 0)
+  if (fd = shm_open("/custom-request-interrupt",O_CREAT|O_RDWR,0666),fd < 0)
     abort();
   if (ftruncate(fd,8) == -1)
     abort();
@@ -252,10 +253,16 @@ static inline void callonce_initialize_resources(IVShmemState* opaque) {
   if (mapped_ptr = (char**)mmap(NULL,8,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0),(void*)mapped_ptr == MAP_FAILED)
     abort();
   *mapped_ptr = (char*)custom_request_interrupt;
+  pthread_t consumer_thread;
+  int ret = pthread_create(&consumer_thread,NULL,g_consume_event,NULL);
+  if(ret != 0)
+    abort();
+  ret = pthread_detach(consumer_thread);
+  if(ret != 0)
+    abort();
 #else
 #error "error"
 #endif    
-  g_consume_event();
   //时序问题 反正保证最后一定可以的flag是g_dev 不是 NULLPTR 其他的全部不行
 }
 
